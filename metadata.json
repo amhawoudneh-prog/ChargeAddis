@@ -1,0 +1,6 @@
+{
+  "name": "ChargeAddis",
+  "description": "EV Charging Station Availability and Management System for Addis Ababa — real-time station discovery on Google Maps, digital queue tracking, attendant bay controls, charging sessions, Telebirr checkout, and utilization analytics.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
