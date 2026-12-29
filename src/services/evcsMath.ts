@@ -1,8 +1,8 @@
 import type {
   ChargerSlot,
+  ConnectorGroupSummary,
   ConnectorType,
   LatLngLiteral,
-  PaymentMethod,
   PlaceSnapshot,
   QueueEntry,
   SpeedTier,
@@ -15,7 +15,9 @@ export const ADDIS_ABABA_CENTER: LatLngLiteral = {
   lng: 38.7525,
 };
 
-function hashString(input: string): number {
+export const GRACE_PERIOD_MINUTES = 10;
+
+export function hashString(input: string): number {
   let hash = 2166136261;
   for (let i = 0; i < input.length; i += 1) {
     hash ^= input.charCodeAt(i);
@@ -25,9 +27,15 @@ function hashString(input: string): number {
 }
 
 /**
- * Deterministic haversine distance (km) for sorting and fallback ranking
- * before an explicit Google Routes API calculation is requested.
+ * Masks phone numbers for operational displays (e.g. "+251 911 *** 21").
  */
+export function maskPhone(phone: string | undefined): string {
+  if (!phone) return 'Walk-in';
+  const trimmed = phone.trim();
+  if (trimmed.length < 7) return trimmed;
+  return `${trimmed.slice(0, 8)} *** ${trimmed.slice(-2)}`;
+}
+
 export function haversineKm(a: LatLngLiteral, b: LatLngLiteral): number {
   const toRad = (deg: number) => (deg * Math.PI) / 180;
   const earthKm = 6371;
@@ -63,11 +71,34 @@ export function formatMinutes(minutes: number): string {
 }
 
 export function formatDurationSeconds(seconds: number): string {
-  const h = Math.floor(seconds / 3600);
-  const m = Math.floor((seconds % 3600) / 60);
-  const s = Math.floor(seconds % 60);
+  const clamped = Math.max(0, Math.floor(seconds));
+  const h = Math.floor(clamped / 3600);
+  const m = Math.floor((clamped % 3600) / 60);
+  const s = Math.floor(clamped % 60);
   const pad = (n: number) => String(n).padStart(2, '0');
   return h > 0 ? `${pad(h)}:${pad(m)}:${pad(s)}` : `${pad(m)}:${pad(s)}`;
+}
+
+/**
+ * Formats countdown until an ISO expiry timestamp (e.g. 10-minute grace hold).
+ */
+export function formatCountdown(expiresAtIso: string | undefined, nowMs = Date.now()): {
+  label: string;
+  expired: boolean;
+  remainingSec: number;
+} {
+  if (!expiresAtIso) return {label: '--:--', expired: false, remainingSec: 0};
+  const diffSec = Math.floor((new Date(expiresAtIso).getTime() - nowMs) / 1000);
+  if (diffSec <= 0) {
+    return {label: '00:00', expired: true, remainingSec: 0};
+  }
+  const m = Math.floor(diffSec / 60);
+  const s = diffSec % 60;
+  return {
+    label: `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`,
+    expired: false,
+    remainingSec: diffSec,
+  };
 }
 
 export function formatRelativeTime(iso: string): string {
@@ -89,24 +120,85 @@ export function speedTierFromKw(kw: number): SpeedTier {
   return 'AC Destination';
 }
 
-export function generateTransactionRef(method: PaymentMethod): string {
-  const prefix =
-    method === 'Telebirr'
-      ? 'TB'
-      : method === 'NFC Tap'
-        ? 'NFC'
-        : method === 'Bank Card'
-          ? 'CRD'
-          : 'POS';
-  const rand = Math.random().toString(36).slice(2, 8).toUpperCase();
-  const stamp = String(Date.now()).slice(-4);
-  return `${prefix}-${stamp}-${rand}`;
+export function generateTelebirrRef(cdrNumber?: number): string {
+  const d = new Date();
+  const ymd = `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}${String(
+    d.getDate()
+  ).padStart(2, '0')}`;
+  const suffix =
+    cdrNumber !== undefined
+      ? String(cdrNumber).padStart(4, '0')
+      : String(Math.floor(1000 + Math.random() * 9000));
+  return `TB-${ymd}-${suffix}`;
 }
 
 /**
- * Generates realistic initial EVCS operational overlay (bays, connectors, tariffs,
- * payment methods) deterministically keyed to a Google Place ID returned at runtime.
+ * Meter anomaly / spike detector (SRS FR-08).
+ * Flags raw readings that exceed physical charger output * session duration (+15% tolerance).
  */
+export function detectMeterSpike(
+  rawMeterKwh: number,
+  powerKw: number,
+  durationMinutes: number
+): {isSpike: boolean; maxTheoreticalKwh: number; message: string | null} {
+  const effectiveHours = Math.max(durationMinutes, 5) / 60;
+  const maxTheoreticalKwh = Number((powerKw * effectiveHours).toFixed(2));
+  const threshold = maxTheoreticalKwh * 1.15;
+  if (rawMeterKwh > threshold && rawMeterKwh > 5) {
+    return {
+      isSpike: true,
+      maxTheoreticalKwh,
+      message: `Exceeds ${powerKw} kW nominal session curve (max ~${maxTheoreticalKwh.toFixed(1)} kWh in ${Math.max(5, Math.round(durationMinutes))} min). Possible meter spike — verify BMS intake.`,
+    };
+  }
+  return {isSpike: false, maxTheoreticalKwh, message: null};
+}
+
+/**
+ * Groups chargers at a station by connector type for FR-01 / FR-02 display cards
+ * (e.g. "CCS2 (60 kW) · 0 / 2 Available").
+ */
+export function groupConnectorsByType(
+  chargers: ChargerSlot[],
+  queueEntries: QueueEntry[],
+  stationId: string
+): ConnectorGroupSummary[] {
+  const map = new Map<ConnectorType, ChargerSlot[]>();
+  for (const c of chargers) {
+    const existing = map.get(c.connectorType) ?? [];
+    existing.push(c);
+    map.set(c.connectorType, existing);
+  }
+
+  return Array.from(map.entries()).map(([connectorType, slots]) => {
+    const available = slots.filter((s) => s.status === 'available').length;
+    const held = slots.filter((s) => s.status === 'held').length;
+    const occupied = slots.filter((s) => s.status === 'occupied').length;
+    const outOfService = slots.filter((s) => s.status === 'out_of_service').length;
+    const operationalTotal = slots.length - outOfService;
+    const maxKw = Math.max(...slots.map((s) => s.powerKw), 0);
+    const queueLength = queueEntries.filter(
+      (q) =>
+        q.stationId === stationId &&
+        q.connectorType === connectorType &&
+        (q.status === 'waiting' || q.status === 'notified')
+    ).length;
+
+    return {
+      connectorType,
+      powerKw: maxKw,
+      available,
+      held,
+      occupied,
+      outOfService,
+      operationalTotal,
+      queueLength,
+      // FR-02: Conditional queue active ONLY when all matching operational bays are occupied/held
+      queueActive: operationalTotal > 0 && available === 0,
+    };
+  });
+}
+
 export function buildInitialOverlayForPlace(place: PlaceSnapshot): StationOverlay {
   const seed = hashString(place.placeId);
   const isTeleEvPartner =
@@ -114,7 +206,7 @@ export function buildInitialOverlayForPlace(place: PlaceSnapshot): StationOverla
     place.name.toLowerCase().includes('tele') ||
     seed % 2 === 0;
 
-  const bayCount = 3 + (seed % 5); // 3 to 7 bays
+  const bayCount = 3 + (seed % 4);
   const connectorPool: ConnectorType[] = ['CCS2', 'GB/T', 'Type 2', 'CHAdeMO'];
   const now = Date.now();
 
@@ -126,78 +218,72 @@ export function buildInitialOverlayForPlace(place: PlaceSnapshot): StationOverla
         : idx === 1
           ? 'GB/T'
           : connectorPool[slotSeed % connectorPool.length];
-    const powerOptions = isTeleEvPartner
-      ? [60, 120, 180, 250]
-      : [22, 50, 60, 120];
+    const powerOptions = [60, 120, 180];
     const powerKw = powerOptions[slotSeed % powerOptions.length];
     const speedTier = speedTierFromKw(powerKw);
-
-    // Ensure a balanced mix of available, occupied, reserved, and occasional maintenance.
     const statusRoll = (slotSeed + seed) % 10;
+
     let status: ChargerSlot['status'] = 'available';
     let expectedFinishAt: string | undefined;
-    let activeDriverName: string | undefined;
 
-    if (seed % 5 === 0) {
-      // Simulate at least one fully occupied hub so queue & alternative routing are easy to demo.
-      status = idx === bayCount - 1 && bayCount > 4 ? 'reserved' : 'occupied';
+    if (seed % 4 === 0) {
+      status = 'occupied';
     } else if (statusRoll < 4) {
       status = 'available';
     } else if (statusRoll < 8) {
       status = 'occupied';
     } else if (statusRoll === 8) {
-      status = 'reserved';
+      status = 'held';
     } else {
       status = 'out_of_service';
     }
 
     if (status === 'occupied') {
-      const remMinutes = 12 + (slotSeed % 38);
-      expectedFinishAt = new Date(now + remMinutes * 60000).toISOString();
-      activeDriverName = 'Active Session';
-    } else if (status === 'reserved') {
-      expectedFinishAt = new Date(now + 15 * 60000).toISOString();
+      expectedFinishAt = new Date(now + (15 + (slotSeed % 35)) * 60000).toISOString();
+    } else if (status === 'held') {
+      expectedFinishAt = new Date(now + GRACE_PERIOD_MINUTES * 60000).toISOString();
     }
 
     return {
       id: `${place.placeId}-slot-${idx + 1}`,
-      label: `Bay ${String(idx + 1).padStart(2, '0')}`,
+      stationId: place.placeId,
+      label: `CH-${String(idx + 1).padStart(2, '0')}`,
       connectorType,
       powerKw,
       speedTier,
+      controlMode: 'MANUAL',
       status,
       expectedFinishAt,
-      activeDriverName,
       updatedAt: new Date(now).toISOString(),
     };
   });
 
-  const paymentMethods: PaymentMethod[] = isTeleEvPartner
-    ? ['Telebirr', 'NFC Tap', 'Bank Card']
-    : seed % 3 === 0
-      ? ['Telebirr', 'Cash / POS']
-      : ['Telebirr', 'Bank Card', 'Cash / POS'];
-
   return {
     placeId: place.placeId,
-    operatorName: isTeleEvPartner ? 'teleEV Network Partner' : 'Independent EV Hub',
-    tariffEtbPerKwh: isTeleEvPartner ? 14.5 : 13 + (seed % 5),
-    paymentMethods,
+    operatorName: isTeleEvPartner ? 'teleEV Charge Hub' : 'Partner EV Hub',
+    tariffEtbPerKwh: isTeleEvPartner ? 12.0 : 12.5,
+    serviceFeeEtb: 0,
+    telebirrMerchantCode: `TB-EV-${place.placeId.slice(-4).toUpperCase()}`,
+    paymentMethods: ['Telebirr'],
     operatingHours: '06:00 – 23:00 EAT',
+    openTime: '06:00',
+    closeTime: '23:00',
     isTeleEvPartner,
+    isActive: true,
     chargers,
   };
 }
 
-/**
- * Estimates expected wait time (minutes) based on live occupied bay finish times
- * and waiting queue depth divided across operational chargers.
- */
 export function estimateWaitMinutes(
   chargers: ChargerSlot[],
-  queueLength: number
+  queueLength: number,
+  connectorFilter?: ConnectorType
 ): number {
-  const operational = chargers.filter((c) => c.status !== 'out_of_service');
+  const operational = chargers.filter(
+    (c) =>
+      c.status !== 'out_of_service' &&
+      (!connectorFilter || c.connectorType === connectorFilter)
+  );
   if (operational.length === 0) return 0;
 
   const availableCount = operational.filter((c) => c.status === 'available').length;
@@ -205,9 +291,9 @@ export function estimateWaitMinutes(
 
   const now = Date.now();
   const occupiedRem = operational
-    .filter((c) => c.status === 'occupied' || c.status === 'reserved')
+    .filter((c) => c.status === 'occupied' || c.status === 'held')
     .map((c) => {
-      if (!c.expectedFinishAt) return 28;
+      if (!c.expectedFinishAt) return 35;
       const diff = (new Date(c.expectedFinishAt).getTime() - now) / 60000;
       return Math.max(5, Math.min(90, Math.round(diff)));
     })
@@ -216,7 +302,7 @@ export function estimateWaitMinutes(
   if (availableCount > queueLength) return 0;
 
   const slotsNeededAhead = Math.max(0, queueLength - availableCount);
-  const avgSessionMin = 30;
+  const avgSessionMin = 45;
   const firstOpenMin = occupiedRem[0] ?? avgSessionMin;
 
   if (slotsNeededAhead === 0) return firstOpenMin;
@@ -224,7 +310,6 @@ export function estimateWaitMinutes(
   const extraWaves = Math.floor(slotsNeededAhead / operational.length);
   const offsetIndex = slotsNeededAhead % Math.max(1, occupiedRem.length);
   const baseWait = occupiedRem[offsetIndex] ?? firstOpenMin;
-
   return Math.max(5, Math.round(baseWait + extraWaves * avgSessionMin));
 }
 
@@ -240,8 +325,8 @@ export function hydrateStation(
       (q.status === 'waiting' || q.status === 'notified')
   );
   const availableCount = overlay.chargers.filter((c) => c.status === 'available').length;
+  const heldCount = overlay.chargers.filter((c) => c.status === 'held').length;
   const occupiedCount = overlay.chargers.filter((c) => c.status === 'occupied').length;
-  const reservedCount = overlay.chargers.filter((c) => c.status === 'reserved').length;
   const outOfServiceCount = overlay.chargers.filter(
     (c) => c.status === 'out_of_service'
   ).length;
@@ -254,8 +339,8 @@ export function hydrateStation(
     ...place,
     ...overlay,
     availableCount,
+    heldCount,
     occupiedCount,
-    reservedCount,
     outOfServiceCount,
     queueLength: activeQueue.length,
     estimatedWaitMin,
@@ -263,10 +348,6 @@ export function hydrateStation(
   };
 }
 
-/**
- * Ranks alternative nearby stations when a selected hub is full or congested.
- * Weights: immediate availability > short wait > proximity > connector match.
- */
 export function recommendAlternativeStations(
   target: Station,
   allStations: Station[],
@@ -295,9 +376,6 @@ export function recommendAlternativeStations(
     .map((item) => item.station);
 }
 
-/**
- * Optional gentle audio notification chime using Web Audio API.
- */
 export function playTurnAlertChime(): void {
   try {
     const AudioCtx =
@@ -307,7 +385,7 @@ export function playTurnAlertChime(): void {
     if (!AudioCtx) return;
     const ctx = new AudioCtx();
     const now = ctx.currentTime;
-    const tones = [587.33, 880]; // D5 -> A5
+    const tones = [587.33, 880];
     tones.forEach((freq, i) => {
       const osc = ctx.createOscillator();
       const gain = ctx.createGain();
@@ -322,6 +400,365 @@ export function playTurnAlertChime(): void {
       osc.stop(now + i * 0.16 + 0.4);
     });
   } catch {
-    // Audio playback may be blocked until user interacts with page.
+    // Ignore autoplay restrictions.
   }
 }
+
+/**
+ * Default Addis Ababa stations used both for local demo mode (before Supabase .env
+ * is connected) and as realistic placeholders when Google Maps API is unavailable.
+ */
+export const DEFAULT_SEED_STATIONS: Array<{place: PlaceSnapshot; overlay: StationOverlay}> = [
+  {
+    place: {
+      placeId: '11111111-1111-4111-8111-111111111101',
+      name: '4 Kilo EV Charge Hub',
+      address: 'King George VI St, 4 Kilo, Arada, Addis Ababa',
+      location: {lat: 9.0358, lng: 38.7636},
+    },
+    overlay: {
+      placeId: '11111111-1111-4111-8111-111111111101',
+      operatorName: 'teleEV Charge Hub',
+      tariffEtbPerKwh: 12.0,
+      serviceFeeEtb: 0,
+      telebirrMerchantCode: 'TB-EV-4KILO',
+      paymentMethods: ['Telebirr'],
+      operatingHours: '06:00 – 23:00 EAT',
+      openTime: '06:00',
+      closeTime: '23:00',
+      isTeleEvPartner: true,
+      isActive: true,
+      chargers: [
+        {
+          id: 'ch-4k-01',
+          stationId: '11111111-1111-4111-8111-111111111101',
+          label: 'CH-01',
+          connectorType: 'CCS2',
+          powerKw: 60,
+          speedTier: 'DC Fast',
+          controlMode: 'MANUAL',
+          status: 'occupied',
+          expectedFinishAt: new Date(Date.now() + 19 * 60000).toISOString(),
+          activeDriverId: 'usr-driver-2',
+          activeDriverName: 'Bernabas Abraham',
+          activeDriverPhone: '+251 94 567 8901',
+          activeSessionId: 'ses-active-4k-01',
+          updatedAt: new Date().toISOString(),
+        },
+        {
+          id: 'ch-4k-02',
+          stationId: '11111111-1111-4111-8111-111111111101',
+          label: 'CH-02',
+          connectorType: 'CCS2',
+          powerKw: 60,
+          speedTier: 'DC Fast',
+          controlMode: 'MANUAL',
+          status: 'held',
+          expectedFinishAt: new Date(Date.now() + 6.7 * 60000).toISOString(),
+          activeDriverId: 'usr-driver-3',
+          activeDriverName: 'Reyyan Tesfaye',
+          activeDriverPhone: '+251 95 678 9012',
+          updatedAt: new Date().toISOString(),
+        },
+        {
+          id: 'ch-4k-03',
+          stationId: '11111111-1111-4111-8111-111111111101',
+          label: 'CH-03',
+          connectorType: 'GB/T',
+          powerKw: 60,
+          speedTier: 'DC Fast',
+          controlMode: 'MANUAL',
+          status: 'occupied',
+          expectedFinishAt: new Date(Date.now() + 34 * 60000).toISOString(),
+          activeDriverName: 'Walk-in Driver',
+          activeDriverPhone: '+251 91 122 3321',
+          activeSessionId: 'ses-active-4k-03',
+          updatedAt: new Date().toISOString(),
+        },
+        {
+          id: 'ch-4k-04',
+          stationId: '11111111-1111-4111-8111-111111111101',
+          label: 'CH-04',
+          connectorType: 'GB/T',
+          powerKw: 60,
+          speedTier: 'DC Fast',
+          controlMode: 'MANUAL',
+          status: 'occupied',
+          expectedFinishAt: new Date(Date.now() + 42 * 60000).toISOString(),
+          activeDriverName: 'Walk-in Driver',
+          activeDriverPhone: '+251 91 344 5589',
+          updatedAt: new Date().toISOString(),
+        },
+        {
+          id: 'ch-4k-05',
+          stationId: '11111111-1111-4111-8111-111111111101',
+          label: 'CH-05',
+          connectorType: 'CHAdeMO',
+          powerKw: 60,
+          speedTier: 'DC Fast',
+          controlMode: 'MANUAL',
+          status: 'out_of_service',
+          updatedAt: new Date().toISOString(),
+        },
+      ],
+    },
+  },
+  {
+    place: {
+      placeId: '11111111-1111-4111-8111-111111111102',
+      name: 'Bole Medhanialem Fast Hub',
+      address: 'Cameroon St, Bole Medhanialem, Addis Ababa',
+      location: {lat: 8.9974, lng: 38.7866},
+    },
+    overlay: {
+      placeId: '11111111-1111-4111-8111-111111111102',
+      operatorName: 'teleEV Charge Hub',
+      tariffEtbPerKwh: 12.5,
+      serviceFeeEtb: 0,
+      telebirrMerchantCode: 'TB-EV-BOLE',
+      paymentMethods: ['Telebirr'],
+      operatingHours: '06:00 – 23:30 EAT',
+      openTime: '06:00',
+      closeTime: '23:30',
+      isTeleEvPartner: true,
+      isActive: true,
+      chargers: [
+        {
+          id: 'ch-bole-01',
+          stationId: '11111111-1111-4111-8111-111111111102',
+          label: 'CH-01',
+          connectorType: 'CCS2',
+          powerKw: 120,
+          speedTier: 'Ultra-Fast',
+          controlMode: 'MANUAL',
+          status: 'available',
+          updatedAt: new Date().toISOString(),
+        },
+        {
+          id: 'ch-bole-02',
+          stationId: '11111111-1111-4111-8111-111111111102',
+          label: 'CH-02',
+          connectorType: 'CCS2',
+          powerKw: 120,
+          speedTier: 'Ultra-Fast',
+          controlMode: 'MANUAL',
+          status: 'occupied',
+          expectedFinishAt: new Date(Date.now() + 26 * 60000).toISOString(),
+          activeDriverName: 'Walk-in Driver',
+          activeDriverPhone: '+251 91 888 4410',
+          updatedAt: new Date().toISOString(),
+        },
+        {
+          id: 'ch-bole-03',
+          stationId: '11111111-1111-4111-8111-111111111102',
+          label: 'CH-03',
+          connectorType: 'GB/T',
+          powerKw: 60,
+          speedTier: 'DC Fast',
+          controlMode: 'MANUAL',
+          status: 'available',
+          updatedAt: new Date().toISOString(),
+        },
+        {
+          id: 'ch-bole-04',
+          stationId: '11111111-1111-4111-8111-111111111102',
+          label: 'CH-04',
+          connectorType: 'GB/T',
+          powerKw: 60,
+          speedTier: 'DC Fast',
+          controlMode: 'MANUAL',
+          status: 'occupied',
+          expectedFinishAt: new Date(Date.now() + 31 * 60000).toISOString(),
+          activeDriverName: 'Walk-in Driver',
+          activeDriverPhone: '+251 92 777 6621',
+          updatedAt: new Date().toISOString(),
+        },
+      ],
+    },
+  },
+  {
+    place: {
+      placeId: '11111111-1111-4111-8111-111111111103',
+      name: 'Kazanchis Business Corridor Hub',
+      address: 'Guinea Conakry St, Kazanchis, Kirkos, Addis Ababa',
+      location: {lat: 9.0156, lng: 38.769},
+    },
+    overlay: {
+      placeId: '11111111-1111-4111-8111-111111111103',
+      operatorName: 'Ethio E-Mobility Partner',
+      tariffEtbPerKwh: 12.0,
+      serviceFeeEtb: 0,
+      telebirrMerchantCode: 'TB-EV-KAZ',
+      paymentMethods: ['Telebirr'],
+      operatingHours: '06:00 – 22:30 EAT',
+      openTime: '06:00',
+      closeTime: '22:30',
+      isTeleEvPartner: true,
+      isActive: true,
+      chargers: [
+        {
+          id: 'ch-kaz-01',
+          stationId: '11111111-1111-4111-8111-111111111103',
+          label: 'CH-01',
+          connectorType: 'CCS2',
+          powerKw: 60,
+          speedTier: 'DC Fast',
+          controlMode: 'MANUAL',
+          status: 'available',
+          updatedAt: new Date().toISOString(),
+        },
+        {
+          id: 'ch-kaz-02',
+          stationId: '11111111-1111-4111-8111-111111111103',
+          label: 'CH-02',
+          connectorType: 'GB/T',
+          powerKw: 60,
+          speedTier: 'DC Fast',
+          controlMode: 'MANUAL',
+          status: 'occupied',
+          expectedFinishAt: new Date(Date.now() + 14 * 60000).toISOString(),
+          activeDriverName: 'Walk-in Driver',
+          activeDriverPhone: '+251 93 666 5511',
+          updatedAt: new Date().toISOString(),
+        },
+        {
+          id: 'ch-kaz-03',
+          stationId: '11111111-1111-4111-8111-111111111103',
+          label: 'CH-03',
+          connectorType: 'Type 2',
+          powerKw: 22,
+          speedTier: 'AC Destination',
+          controlMode: 'MANUAL',
+          status: 'available',
+          updatedAt: new Date().toISOString(),
+        },
+      ],
+    },
+  },
+  {
+    place: {
+      placeId: '11111111-1111-4111-8111-111111111104',
+      name: 'Meskel Square Express Charge',
+      address: 'Meskel Square, Kirkos, Addis Ababa',
+      location: {lat: 9.0104, lng: 38.7611},
+    },
+    overlay: {
+      placeId: '11111111-1111-4111-8111-111111111104',
+      operatorName: 'teleEV Charge Hub',
+      tariffEtbPerKwh: 13.0,
+      serviceFeeEtb: 0,
+      telebirrMerchantCode: 'TB-EV-MSQ',
+      paymentMethods: ['Telebirr'],
+      operatingHours: '00:00 – 23:59 EAT',
+      openTime: '00:00',
+      closeTime: '23:59',
+      isTeleEvPartner: true,
+      isActive: true,
+      chargers: [
+        {
+          id: 'ch-msq-01',
+          stationId: '11111111-1111-4111-8111-111111111104',
+          label: 'CH-01',
+          connectorType: 'CCS2',
+          powerKw: 180,
+          speedTier: 'Ultra-Fast',
+          controlMode: 'MANUAL',
+          status: 'available',
+          updatedAt: new Date().toISOString(),
+        },
+        {
+          id: 'ch-msq-02',
+          stationId: '11111111-1111-4111-8111-111111111104',
+          label: 'CH-02',
+          connectorType: 'CCS2',
+          powerKw: 120,
+          speedTier: 'Ultra-Fast',
+          controlMode: 'MANUAL',
+          status: 'occupied',
+          expectedFinishAt: new Date(Date.now() + 28 * 60000).toISOString(),
+          activeDriverName: 'Walk-in Driver',
+          activeDriverPhone: '+251 94 222 1088',
+          updatedAt: new Date().toISOString(),
+        },
+        {
+          id: 'ch-msq-03',
+          stationId: '11111111-1111-4111-8111-111111111104',
+          label: 'CH-03',
+          connectorType: 'GB/T',
+          powerKw: 120,
+          speedTier: 'Ultra-Fast',
+          controlMode: 'MANUAL',
+          status: 'available',
+          updatedAt: new Date().toISOString(),
+        },
+        {
+          id: 'ch-msq-04',
+          stationId: '11111111-1111-4111-8111-111111111104',
+          label: 'CH-04',
+          connectorType: 'CHAdeMO',
+          powerKw: 60,
+          speedTier: 'DC Fast',
+          controlMode: 'MANUAL',
+          status: 'available',
+          updatedAt: new Date().toISOString(),
+        },
+      ],
+    },
+  },
+  {
+    place: {
+      placeId: '11111111-1111-4111-8111-111111111105',
+      name: 'CMC Michael Charging Station',
+      address: 'CMC Road, Yeka, Addis Ababa',
+      location: {lat: 9.0209, lng: 38.8421},
+    },
+    overlay: {
+      placeId: '11111111-1111-4111-8111-111111111105',
+      operatorName: 'Independent EV Hub',
+      tariffEtbPerKwh: 11.5,
+      serviceFeeEtb: 0,
+      telebirrMerchantCode: 'TB-EV-CMC',
+      paymentMethods: ['Telebirr'],
+      operatingHours: '06:30 – 22:00 EAT',
+      openTime: '06:30',
+      closeTime: '22:00',
+      isTeleEvPartner: false,
+      isActive: true,
+      chargers: [
+        {
+          id: 'ch-cmc-01',
+          stationId: '11111111-1111-4111-8111-111111111105',
+          label: 'CH-01',
+          connectorType: 'GB/T',
+          powerKw: 60,
+          speedTier: 'DC Fast',
+          controlMode: 'MANUAL',
+          status: 'available',
+          updatedAt: new Date().toISOString(),
+        },
+        {
+          id: 'ch-cmc-02',
+          stationId: '11111111-1111-4111-8111-111111111105',
+          label: 'CH-02',
+          connectorType: 'CCS2',
+          powerKw: 60,
+          speedTier: 'DC Fast',
+          controlMode: 'MANUAL',
+          status: 'available',
+          updatedAt: new Date().toISOString(),
+        },
+        {
+          id: 'ch-cmc-03',
+          stationId: '11111111-1111-4111-8111-111111111105',
+          label: 'CH-03',
+          connectorType: 'Type 2',
+          powerKw: 22,
+          speedTier: 'AC Destination',
+          controlMode: 'MANUAL',
+          status: 'out_of_service',
+          updatedAt: new Date().toISOString(),
+        },
+      ],
+    },
+  },
+];

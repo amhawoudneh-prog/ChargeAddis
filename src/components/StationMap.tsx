@@ -6,10 +6,21 @@ import {
   useMap,
   useMapsLibrary,
 } from '@vis.gl/react-google-maps';
-import {Compass, ExternalLink, Loader2, LocateFixed, RefreshCw, Route as RouteIcon} from 'lucide-react';
+import {
+  AlertTriangle,
+  Compass,
+  ExternalLink,
+  Loader2,
+  LocateFixed,
+  MapPin,
+  Route as RouteIcon,
+} from 'lucide-react';
 import {useApp} from '../context/AppContext';
-import type {LatLngLiteral, PlaceSnapshot, Station} from '../types/evcs';
-import {ADDIS_ABABA_CENTER, formatMinutes} from '../services/evcsMath';
+import type {LatLngLiteral, Station} from '../types/evcs';
+import {ADDIS_ABABA_CENTER, formatDistance, formatMinutes} from '../services/evcsMath';
+
+const RAW_MAPS_KEY = (import.meta.env.VITE_GOOGLE_MAPS_API_KEY as string | undefined)?.trim() ?? '';
+const MAPS_KEY_CONFIGURED = Boolean(RAW_MAPS_KEY && RAW_MAPS_KEY !== 'MY_GOOGLE_MAPS_API_KEY');
 
 function isQuotaError(err: unknown): boolean {
   const msg = String(err ?? '').toUpperCase();
@@ -21,155 +32,149 @@ function isQuotaError(err: unknown): boolean {
   );
 }
 
-function extractLatLng(loc: unknown): LatLngLiteral | null {
-  if (!loc || typeof loc !== 'object') return null;
-  const candidate = loc as {
-    lat?: number | (() => number);
-    lng?: number | (() => number);
-  };
-  const lat = typeof candidate.lat === 'function' ? candidate.lat() : candidate.lat;
-  const lng = typeof candidate.lng === 'function' ? candidate.lng() : candidate.lng;
-  if (typeof lat === 'number' && typeof lng === 'number') {
-    return {lat, lng};
-  }
-  return null;
-}
-
-/**
- * Headless Places API (New) loader mounted inside APIProvider so stations are
- * fetched once regardless of which dashboard role opens first.
- */
-export function PlacesStationLoader() {
-  const placesLib = useMapsLibrary('places');
-  const {
-    syncDiscoveredPlaces,
-    setPlacesLoading,
-    setPlacesError,
-  } = useApp();
-
-  const inFlightRef = useRef<{key: string; promise: Promise<void>} | null>(null);
-  const lastFetchedKeyRef = useRef<string | null>(null);
-  const syncRef = useRef(syncDiscoveredPlaces);
-  const setLoadingRef = useRef(setPlacesLoading);
-  const setErrorRef = useRef(setPlacesError);
-  syncRef.current = syncDiscoveredPlaces;
-  setLoadingRef.current = setPlacesLoading;
-  setErrorRef.current = setPlacesError;
-
-  const placesReady = Boolean(placesLib);
-
-  useEffect(() => {
-    if (!placesReady || !placesLib) return;
-    const requestKey = 'addis-ababa-evcs-v1';
-    if (lastFetchedKeyRef.current === requestKey) return;
-    if (inFlightRef.current?.key === requestKey) return;
-
-    let cancelled = false;
-    setLoadingRef.current(true);
-    setErrorRef.current(null);
-
-    const runFetch = async () => {
-      try {
-        const PlaceClass = (placesLib as unknown as {
-          Place: {
-            searchNearby: (req: Record<string, unknown>) => Promise<{places?: Array<Record<string, unknown>>}>;
-            searchByText: (req: Record<string, unknown>) => Promise<{places?: Array<Record<string, unknown>>}>;
-          };
-        }).Place;
-
-        const fields = [
-          'id',
-          'displayName',
-          'location',
-          'formattedAddress',
-          'googleMapsURI',
-          'businessStatus',
-        ];
-
-        let rawPlaces: Array<Record<string, unknown>> = [];
-        const nearbyRes = await PlaceClass.searchNearby({
-          fields,
-          locationRestriction: {
-            center: ADDIS_ABABA_CENTER,
-            radius: 20000,
-          },
-          includedPrimaryTypes: ['electric_vehicle_charging_station'],
-          maxResultCount: 20,
-        });
-        rawPlaces = nearbyRes?.places ?? [];
-
-        // Empty-result text search fallback only (never retry on quota/API errors).
-        if (rawPlaces.length === 0) {
-          const textRes = await PlaceClass.searchByText({
-            textQuery: 'electric vehicle charging station Addis Ababa',
-            fields,
-            language: 'en',
-            region: 'ET',
-            maxResultCount: 16,
-          });
-          rawPlaces = textRes?.places ?? [];
-        }
-
-        const mapped: PlaceSnapshot[] = [];
-        for (const p of rawPlaces) {
-          const loc = extractLatLng(p.location);
-          const id = typeof p.id === 'string' ? p.id : '';
-          const name = typeof p.displayName === 'string' ? p.displayName : '';
-          if (!id || !name || !loc) continue;
-          mapped.push({
-            placeId: id,
-            name,
-            address:
-              typeof p.formattedAddress === 'string'
-                ? p.formattedAddress
-                : 'Addis Ababa, Ethiopia',
-            location: loc,
-            googleMapsUri:
-              typeof p.googleMapsURI === 'string' ? p.googleMapsURI : undefined,
-            businessStatus:
-              typeof p.businessStatus === 'string' ? p.businessStatus : undefined,
-          });
-        }
-
-        if (!cancelled) {
-          lastFetchedKeyRef.current = requestKey;
-          syncRef.current(mapped);
-          if (mapped.length === 0) {
-            setErrorRef.current(
-              'No public EV charging locations were returned for Addis Ababa. Admins can onboard hubs manually using Places search.'
-            );
-          }
-        }
-      } catch (err) {
-        if (isQuotaError(err)) {
-          window.dispatchEvent(new CustomEvent('gmp-quota-exceeded'));
-        }
-        if (!cancelled) {
-          lastFetchedKeyRef.current = requestKey;
-          setErrorRef.current(
-            isQuotaError(err)
-              ? 'Google Maps Places quota reached. Please try again later or update your billing plan.'
-              : 'Unable to load EV charging locations from Google Maps Places right now.'
-          );
-        }
-      } finally {
-        inFlightRef.current = null;
-        if (!cancelled) setLoadingRef.current(false);
-      }
-    };
-
-    inFlightRef.current = {key: requestKey, promise: runFetch()};
-    return () => {
-      cancelled = true;
-    };
-  }, [placesReady, placesLib]);
-
-  return null;
-}
-
 interface StationMapProps {
   stations: Station[];
   onSelectStation: (stationId: string) => void;
+}
+
+/**
+ * Interactive Addis Ababa fallback map placeholder rendered whenever
+ * VITE_GOOGLE_MAPS_API_KEY is missing, invalid, or hits quota limits.
+ */
+function FallbackMapPlaceholder({
+  stations,
+  selectedStationId,
+  onSelectStation,
+  reason,
+}: {
+  stations: Station[];
+  selectedStationId: string | null;
+  onSelectStation: (id: string) => void;
+  reason: string;
+}) {
+  // Project Addis Ababa lat/lng loosely onto a stylized 100x100 grid so markers stay spatially meaningful.
+  const minLat = 8.985;
+  const maxLat = 9.055;
+  const minLng = 38.725;
+  const maxLng = 38.86;
+
+  function toPercent(loc: LatLngLiteral): {left: string; top: string} {
+    const x = ((loc.lng - minLng) / (maxLng - minLng)) * 78 + 11;
+    const y = (1 - (loc.lat - minLat) / (maxLat - minLat)) * 72 + 14;
+    return {
+      left: `${Math.max(8, Math.min(92, x))}%`,
+      top: `${Math.max(12, Math.min(86, y))}%`,
+    };
+  }
+
+  return (
+    <div className="relative w-full h-full min-h-[420px] bg-slate-900 text-white overflow-hidden flex flex-col">
+      {/* Subtle Addis Ababa street-grid SVG placeholder */}
+      <svg
+        className="absolute inset-0 w-full h-full opacity-20 pointer-events-none"
+        aria-hidden="true"
+        viewBox="0 0 800 600"
+        preserveAspectRatio="xMidYMid slice"
+      >
+        <defs>
+          <pattern id="fallback-grid" width="48" height="48" patternUnits="userSpaceOnUse">
+            <path d="M 48 0 L 0 0 0 48" fill="none" stroke="#64748b" strokeWidth="1" />
+          </pattern>
+        </defs>
+        <rect width="800" height="600" fill="url(#fallback-grid)" />
+        <path
+          d="M 80 420 Q 260 280 420 260 T 720 180"
+          fill="none"
+          stroke="#10b981"
+          strokeWidth="2.5"
+          strokeDasharray="8 6"
+        />
+        <path
+          d="M 210 90 L 360 280 L 520 490"
+          fill="none"
+          stroke="#38bdf8"
+          strokeWidth="1.5"
+          strokeDasharray="6 6"
+        />
+        <circle cx="380" cy="270" r="145" fill="none" stroke="#334155" strokeWidth="1.5" />
+        <circle cx="380" cy="270" r="75" fill="none" stroke="#334155" strokeWidth="1" />
+      </svg>
+
+      {/* Top info banner */}
+      <div className="relative z-10 m-3 bg-slate-800/95 backdrop-blur-sm border border-slate-700 rounded-lg px-3.5 py-2.5 flex items-start gap-2.5 max-w-md shadow-lg">
+        <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+        <div className="text-xs leading-relaxed">
+          <p className="font-semibold text-white">Map preview placeholder active</p>
+          <p className="text-slate-300 mt-0.5">{reason}</p>
+        </div>
+      </div>
+
+      {/* Interactive station pins positioned by relative Addis Ababa coordinates */}
+      <div className="relative flex-1 min-h-[260px]">
+        {stations.map((station) => {
+          const pos = toPercent(station.location);
+          const isSelected = station.placeId === selectedStationId;
+          const isOpen = station.availableCount > 0;
+          const badgeClass = isOpen
+            ? 'bg-emerald-600 border-emerald-400 text-white'
+            : station.heldCount > 0
+              ? 'bg-amber-500 border-amber-300 text-slate-950'
+              : 'bg-rose-600 border-rose-400 text-white';
+
+          return (
+            <button
+              key={station.placeId}
+              type="button"
+              onClick={() => onSelectStation(station.placeId)}
+              style={{left: pos.left, top: pos.top}}
+              className={`absolute -translate-x-1/2 -translate-y-1/2 group flex flex-col items-center gap-1 transition-transform ${
+                isSelected ? 'z-20 scale-110' : 'z-10 hover:scale-105'
+              }`}
+            >
+              <span
+                className={`px-2.5 py-1 rounded-md border text-xs font-mono font-semibold shadow-lg tabular-nums whitespace-nowrap ${badgeClass} ${
+                  isSelected ? 'ring-2 ring-white ring-offset-2 ring-offset-slate-900' : ''
+                }`}
+              >
+                {station.availableCount}/{station.chargers.length}
+              </span>
+              <span className="px-2 py-0.5 rounded bg-slate-950/90 border border-slate-700 text-[10px] font-medium text-slate-100 whitespace-nowrap max-w-[140px] truncate">
+                {station.name.replace(' EV Charge Hub', '').replace(' Charging Station', '')}
+              </span>
+            </button>
+          );
+        })}
+
+        {stations.length === 0 && (
+          <div className="absolute inset-0 flex flex-col items-center justify-center text-slate-400 text-sm gap-2">
+            <MapPin className="w-6 h-6" />
+            <span>No stations match the active filters.</span>
+          </div>
+        )}
+      </div>
+
+      {/* Bottom quick-legend */}
+      <div className="relative z-10 p-3 flex flex-wrap items-center justify-between gap-2 bg-slate-950/75 border-t border-slate-800 text-[11px] text-slate-300">
+        <div className="flex items-center gap-3">
+          <span className="inline-flex items-center gap-1.5">
+            <span className="w-2.5 h-2.5 rounded-sm bg-emerald-500" />
+            Available
+          </span>
+          <span className="inline-flex items-center gap-1.5">
+            <span className="w-2.5 h-2.5 rounded-sm bg-amber-400" />
+            Held (10m)
+          </span>
+          <span className="inline-flex items-center gap-1.5">
+            <span className="w-2.5 h-2.5 rounded-sm bg-rose-500" />
+            Full / FIFO Queue
+          </span>
+        </div>
+        <span className="font-mono text-slate-400">
+          Addis Ababa schematic · {stations.length} hubs
+        </span>
+      </div>
+    </div>
+  );
 }
 
 function MapController({
@@ -194,7 +199,6 @@ function MapController({
   setRouteSummaryRef.current = setRouteSummary;
   pushToastRef.current = pushToast;
 
-  // Pan smoothly to selected station.
   const selectedId = selectedStation?.placeId ?? null;
   const selectedLat = selectedStation?.location.lat ?? null;
   const selectedLng = selectedStation?.location.lng ?? null;
@@ -206,7 +210,6 @@ function MapController({
     if (zoom < 13) map.setZoom(14);
   }, [map, selectedId, selectedLat, selectedLng]);
 
-  // Compute and draw route polyline with Route.computeRoutes() (modern Routes API).
   const targetId = routeTargetStation?.placeId ?? null;
   const targetLat = routeTargetStation?.location.lat ?? null;
   const targetLng = routeTargetStation?.location.lng ?? null;
@@ -215,7 +218,6 @@ function MapController({
   const routesReady = Boolean(routesLib);
 
   useEffect(() => {
-    // Clear existing polylines on route change or clear.
     polylinesRef.current.forEach((p) => p.setMap(null));
     polylinesRef.current = [];
 
@@ -292,7 +294,7 @@ function MapController({
           lastRouteKeyRef.current = requestKey;
           pushToastRef.current({
             title: 'Route unavailable',
-            message: 'Unable to calculate driving route right now. Use external Google Maps directions instead.',
+            message: 'Use the external Google Maps link for turn-by-turn directions.',
             tone: 'amber',
           });
         }
@@ -314,13 +316,27 @@ export function StationMap({stations, onSelectStation}: StationMapProps) {
     setUserLocation,
     routeTargetStationId,
     setRouteTargetStationId,
-    placesLoading,
-    placesError,
+    quotaExceeded,
     pushToast,
   } = useApp();
 
   const [infoWindowId, setInfoWindowId] = useState<string | null>(null);
   const [locating, setLocating] = useState(false);
+
+  if (!MAPS_KEY_CONFIGURED || quotaExceeded) {
+    return (
+      <FallbackMapPlaceholder
+        stations={stations}
+        selectedStationId={selectedStationId}
+        onSelectStation={onSelectStation}
+        reason={
+          quotaExceeded
+            ? 'Google Maps failed to load or exceeded quota. All station pins, queues, and live updates continue to work normally below.'
+            : 'Add VITE_GOOGLE_MAPS_API_KEY to .env to enable live Google Maps tiles. Using interactive Addis Ababa schematic view in the meantime.'
+        }
+      />
+    );
+  }
 
   const infoStation = stations.find((s) => s.placeId === infoWindowId) ?? null;
   const routeTargetStation =
@@ -330,7 +346,7 @@ export function StationMap({stations, onSelectStation}: StationMapProps) {
     if (!navigator.geolocation) {
       pushToast({
         title: 'Geolocation unavailable',
-        message: 'Using central Addis Ababa as your starting location.',
+        message: 'Using central Addis Ababa as your reference point.',
         tone: 'slate',
       });
       return;
@@ -338,14 +354,11 @@ export function StationMap({stations, onSelectStation}: StationMapProps) {
     setLocating(true);
     navigator.geolocation.getCurrentPosition(
       (pos) => {
-        setUserLocation({
-          lat: pos.coords.latitude,
-          lng: pos.coords.longitude,
-        });
+        setUserLocation({lat: pos.coords.latitude, lng: pos.coords.longitude});
         setLocating(false);
         pushToast({
           title: 'Location updated',
-          message: 'Distances recalculated from your current GPS position.',
+          message: 'Distances recalculated from your GPS position.',
           tone: 'emerald',
         });
       },
@@ -353,7 +366,7 @@ export function StationMap({stations, onSelectStation}: StationMapProps) {
         setLocating(false);
         pushToast({
           title: 'Location permission declined',
-          message: 'Using central Addis Ababa as the default reference point.',
+          message: 'Using central Addis Ababa as default.',
           tone: 'slate',
         });
       },
@@ -365,7 +378,6 @@ export function StationMap({stations, onSelectStation}: StationMapProps) {
     <div className="relative w-full h-full min-h-[420px] bg-slate-100 overflow-hidden">
       <GoogleMap
         mapId="DEMO_MAP_ID"
-        internalUsageAttributionIds={['gmp_mcp_codeassist_v1_aistudio']}
         defaultCenter={ADDIS_ABABA_CENTER}
         defaultZoom={12}
         gestureHandling="greedy"
@@ -381,22 +393,20 @@ export function StationMap({stations, onSelectStation}: StationMapProps) {
           userLocation={userLocation}
         />
 
-        {/* User origin pin */}
         {userLocation && (
           <AdvancedMarker position={userLocation} title="Your location">
             <div className="w-4 h-4 rounded-full bg-slate-900 border-2 border-white shadow-md" />
           </AdvancedMarker>
         )}
 
-        {/* Live EV station markers */}
         {stations.map((station) => {
           const isSelected = station.placeId === selectedStationId;
           const isOpen = station.availableCount > 0;
           const bgClass = isOpen
             ? 'bg-emerald-600 text-white border-emerald-700'
-            : station.reservedCount > 0
-              ? 'bg-amber-500 text-white border-amber-600'
-              : 'bg-slate-800 text-white border-slate-900';
+            : station.heldCount > 0
+              ? 'bg-amber-500 text-slate-950 border-amber-600'
+              : 'bg-rose-600 text-white border-rose-700';
 
           return (
             <AdvancedMarker
@@ -412,7 +422,7 @@ export function StationMap({stations, onSelectStation}: StationMapProps) {
               <button
                 type="button"
                 className={`px-2.5 py-1 rounded-md border text-xs font-mono font-semibold shadow-md transition-transform whitespace-nowrap tabular-nums ${bgClass} ${
-                  isSelected ? 'scale-110 ring-2 ring-emerald-300 ring-offset-1' : 'hover:scale-105'
+                  isSelected ? 'scale-110 ring-2 ring-white ring-offset-1' : 'hover:scale-105'
                 }`}
               >
                 {station.availableCount}/{station.chargers.length}
@@ -427,26 +437,16 @@ export function StationMap({stations, onSelectStation}: StationMapProps) {
             onCloseClick={() => setInfoWindowId(null)}
             pixelOffset={[0, -34]}
           >
-            <div className="min-w-[200px] max-w-[240px] p-0.5 text-slate-900">
+            <div className="min-w-[210px] max-w-[250px] p-0.5 text-slate-900">
               <p className="text-sm font-semibold leading-snug">{infoStation.name}</p>
-              <p className="text-xs text-slate-500 mt-0.5 leading-snug">
-                {infoStation.address}
-              </p>
+              <p className="text-xs text-slate-500 mt-0.5">{infoStation.address}</p>
               <div className="flex items-center gap-2 text-xs mt-2 font-mono tabular-nums">
-                <span
-                  className={
-                    infoStation.availableCount > 0
-                      ? 'text-emerald-700 font-semibold'
-                      : 'text-amber-700 font-semibold'
-                  }
-                >
+                <span className={infoStation.availableCount > 0 ? 'text-emerald-700 font-semibold' : 'text-rose-700 font-semibold'}>
                   {infoStation.availableCount}/{infoStation.chargers.length} open
                 </span>
-                <span aria-hidden="true" className="text-slate-300">
-                  ·
-                </span>
+                <span className="text-slate-300">·</span>
                 <span className="text-slate-600">
-                  {formatMinutes(infoStation.estimatedWaitMin)}
+                  {formatMinutes(infoStation.estimatedWaitMin)} · {formatDistance(infoStation.distanceKm)}
                 </span>
               </div>
               <div className="flex items-center gap-2 mt-2.5 pt-2 border-t border-slate-100">
@@ -458,40 +458,41 @@ export function StationMap({stations, onSelectStation}: StationMapProps) {
                   <RouteIcon className="w-3.5 h-3.5" />
                   <span>Show route</span>
                 </button>
-                {infoStation.googleMapsUri && (
-                  <a
-                    href={infoStation.googleMapsUri}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="inline-flex items-center gap-1 text-xs font-medium text-slate-600 hover:text-slate-900 ml-auto"
-                  >
-                    <span>Maps</span>
-                    <ExternalLink className="w-3 h-3" />
-                  </a>
-                )}
+                <a
+                  href={
+                    infoStation.googleMapsUri ||
+                    `https://www.google.com/maps/dir/?api=1&destination=${infoStation.location.lat},${infoStation.location.lng}`
+                  }
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1 text-xs font-medium text-slate-600 hover:text-slate-900 ml-auto"
+                >
+                  <span>Directions</span>
+                  <ExternalLink className="w-3 h-3" />
+                </a>
               </div>
             </div>
           </InfoWindow>
         )}
       </GoogleMap>
 
-      {/* Compact legend overlay (bottom-left) */}
-      <div className="absolute bottom-3 left-3 bg-white/95 backdrop-blur-sm border border-slate-200 rounded-lg px-3 py-2 shadow-sm text-[11px] text-slate-700 flex items-center gap-3">
+      {/* Legend */}
+      <div className="absolute bottom-3 left-3 bg-slate-900/95 text-slate-100 border border-slate-700 rounded-lg px-3 py-2 shadow-sm text-[11px] flex items-center gap-3">
         <span className="inline-flex items-center gap-1.5">
-          <span className="w-2.5 h-2.5 rounded-sm bg-emerald-600" />
-          Open bays
+          <span className="w-2.5 h-2.5 rounded-sm bg-emerald-500" />
+          Open
         </span>
         <span className="inline-flex items-center gap-1.5">
-          <span className="w-2.5 h-2.5 rounded-sm bg-amber-500" />
-          Reserved
+          <span className="w-2.5 h-2.5 rounded-sm bg-amber-400" />
+          Held (10m)
         </span>
         <span className="inline-flex items-center gap-1.5">
-          <span className="w-2.5 h-2.5 rounded-sm bg-slate-800" />
-          Full
+          <span className="w-2.5 h-2.5 rounded-sm bg-rose-500" />
+          Full / Queue
         </span>
       </div>
 
-      {/* Geolocation + Route reset controls (top-right) */}
+      {/* Controls */}
       <div className="absolute top-3 right-3 flex items-center gap-2">
         {routeTargetStationId && (
           <button
@@ -516,21 +517,6 @@ export function StationMap({stations, onSelectStation}: StationMapProps) {
           <span className="hidden sm:inline">My location</span>
         </button>
       </div>
-
-      {/* Loading / empty / error overlays */}
-      {placesLoading && (
-        <div className="absolute top-3 left-3 bg-white/95 border border-slate-200 rounded-lg px-3 py-2 shadow-sm flex items-center gap-2 text-xs text-slate-700">
-          <Loader2 className="w-3.5 h-3.5 animate-spin text-emerald-600" />
-          <span>Loading charging stations...</span>
-        </div>
-      )}
-
-      {!placesLoading && placesError && (
-        <div className="absolute top-3 left-3 max-w-xs bg-white border border-amber-200 rounded-lg px-3.5 py-2.5 shadow-sm text-xs text-amber-900 flex items-start gap-2">
-          <RefreshCw className="w-3.5 h-3.5 shrink-0 mt-0.5 text-amber-700" />
-          <span>{placesError}</span>
-        </div>
-      )}
     </div>
   );
 }

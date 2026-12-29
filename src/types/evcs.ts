@@ -4,11 +4,19 @@ export type ConnectorType = 'CCS2' | 'GB/T' | 'Type 2' | 'CHAdeMO';
 
 export type SpeedTier = 'AC Destination' | 'DC Fast' | 'Ultra-Fast';
 
-export type PaymentMethod = 'Telebirr' | 'NFC Tap' | 'Bank Card' | 'Cash / POS';
+/**
+ * Per Ethiopian regulatory & ecosystem requirements (SRS FR-10 / FR-11),
+ * Telebirr is the sole supported payment method (manual reconciliation or API).
+ */
+export type PaymentMethod = 'Telebirr';
 
-export type SlotStatus = 'available' | 'occupied' | 'reserved' | 'out_of_service';
+export type PaymentStatus = 'UNPAID' | 'FLAGGED_UNPAID' | 'PAID';
 
-export type QueueStatus = 'waiting' | 'notified' | 'checked_in' | 'cancelled' | 'completed';
+export type ControlMode = 'MANUAL' | 'OCPP_1_6J' | 'OCPP_2_0_1';
+
+export type SlotStatus = 'available' | 'held' | 'occupied' | 'out_of_service';
+
+export type QueueStatus = 'waiting' | 'notified' | 'fulfilled' | 'cancelled' | 'removed';
 
 export interface LatLngLiteral {
   lat: number;
@@ -30,20 +38,24 @@ export interface User {
 
 export interface ChargerSlot {
   id: string;
-  label: string;
+  stationId: string;
+  label: string; // e.g., CH-01
   connectorType: ConnectorType;
   powerKw: number;
   speedTier: SpeedTier;
+  controlMode: ControlMode;
+  ocppIdentityKey?: string;
+  firmwareVersion?: string;
+  lastHeartbeatAt?: string;
   status: SlotStatus;
-  expectedFinishAt?: string;
+  expectedFinishAt?: string; // Holds grace expiry time when status === 'held'
+  activeDriverId?: string;
   activeDriverName?: string;
+  activeDriverPhone?: string;
   activeSessionId?: string;
   updatedAt: string;
 }
 
-/**
- * Place metadata sourced strictly from Google Maps Places API (New) at runtime.
- */
 export interface PlaceSnapshot {
   placeId: string;
   name: string;
@@ -54,29 +66,42 @@ export interface PlaceSnapshot {
   isOpenNow?: boolean;
 }
 
-/**
- * Dynamic EVCS operational state keyed by Google Place ID.
- */
 export interface StationOverlay {
   placeId: string;
   operatorName: string;
   tariffEtbPerKwh: number;
+  serviceFeeEtb: number;
+  telebirrMerchantCode: string;
   paymentMethods: PaymentMethod[];
   operatingHours: string;
+  openTime?: string;
+  closeTime?: string;
   isTeleEvPartner: boolean;
+  isActive: boolean;
   chargers: ChargerSlot[];
-  customLabel?: string;
   addedByAdmin?: boolean;
 }
 
 export interface Station extends PlaceSnapshot, StationOverlay {
   availableCount: number;
+  heldCount: number;
   occupiedCount: number;
-  reservedCount: number;
   outOfServiceCount: number;
   queueLength: number;
   estimatedWaitMin: number;
   distanceKm?: number;
+}
+
+export interface ConnectorGroupSummary {
+  connectorType: ConnectorType;
+  powerKw: number;
+  available: number;
+  held: number;
+  occupied: number;
+  outOfService: number;
+  operationalTotal: number;
+  queueLength: number;
+  queueActive: boolean; // FR-02: true only when all operational bays are busy
 }
 
 export interface QueueEntry {
@@ -85,50 +110,73 @@ export interface QueueEntry {
   stationName: string;
   driverId: string;
   driverName: string;
+  driverPhone?: string;
   vehicle: string;
   connectorType: ConnectorType;
   joinedAt: string;
+  effectiveTimestamp: string;
+  noShowCount: number; // 0, 1 (re-queued), 2 (removed)
   status: QueueStatus;
   estimatedWaitMin: number;
   position: number;
   notifiedAt?: string;
+  graceExpiresAt?: string; // 10-minute arrival window when status === 'notified'
+  assignedChargerId?: string;
   assignedSlotLabel?: string;
 }
 
+/**
+ * Charge Detail Record (CDR) + decoupled async Telebirr payment status (FR-08..FR-11).
+ */
 export interface ChargingSession {
   id: string;
+  cdrNumber: number;
   stationId: string;
   stationName: string;
   slotId: string;
   slotLabel: string;
   connectorType: ConnectorType;
   powerKw: number;
-  driverId: string;
+  driverId?: string;
   driverName: string;
+  driverPhone?: string;
+  attendantId?: string;
+  queueId?: string;
   vehicle: string;
   startedAt: string;
   endedAt?: string;
-  targetSocPct: number;
-  startSocPct: number;
-  currentSocPct: number;
+  // Energy & Meter Verification (FR-08)
+  rawMeterKwh?: number;
+  verifiedKwh?: number;
   kwhDelivered: number;
+  meterOverride: boolean;
+  disputeNotes?: string;
+  // Tariff & Billing (FR-09..FR-11)
   tariffEtbPerKwh: number;
   serviceFeeEtb: number;
   totalEtb: number;
-  status: 'active' | 'pending_payment' | 'paid';
-  paymentMethod?: PaymentMethod;
-  transactionRef?: string;
+  sessionStatus: 'ACTIVE' | 'COMPLETED';
+  // Decoupled Payment Record
+  paymentId?: string;
+  paymentMethod: PaymentMethod;
+  paymentStatus: PaymentStatus;
+  telebirrMerchantCode?: string;
+  telebirrTxRef?: string;
   telebirrPhone?: string;
-  paidAt?: string;
+  confirmedBy?: string;
+  confirmedAt?: string;
+  // Optional live estimate hints for active sessions
+  startSocPct?: number;
+  targetSocPct?: number;
 }
 
 export interface AppNotification {
   id: string;
-  userId: string;
+  userId: string; // 'all' or user UUID
   roleTarget?: UserRole;
   title: string;
   message: string;
-  type: 'turn_ready' | 'slot_vacant' | 'payment' | 'system';
+  type: 'turn_ready' | 'slot_vacant' | 'payment' | 'no_show' | 'system';
   stationId?: string;
   createdAt: string;
   read: boolean;
@@ -138,7 +186,6 @@ export interface FilterState {
   search: string;
   connector: ConnectorType | 'All';
   speed: SpeedTier | 'All';
-  payment: PaymentMethod | 'All';
   availableOnly: boolean;
 }
 
